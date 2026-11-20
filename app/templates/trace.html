@@ -1,10 +1,29 @@
 {% extends "base.html" %}
 {% block title %}{{ trace.trace_id }} · Tail Sampler{% endblock %}
+{% macro handoff_tree(tree) %}
+{%- set ids = {} -%}
+{%- for node in tree.nodes %}{% set _ = ids.update({node.spanId: node}) %}{% endfor -%}
+{%- macro render(span_id, depth) -%}
+{%- set node = ids.get(span_id) -%}
+{%- if node -%}
+<div class="tree-row" style="padding-left:{{ depth * 22 }}px">
+  <span class="muted">{% if node.root %}▣ root{% else %}↳ child{% endif %}</span>
+  <span class="mono small">{{ node.spanId }}</span>
+  <span class="tag">{{ node.service }}</span>
+  {% if node.kind is not none %}<span class="badge">kind {{ node.kind }}</span>{% endif %}
+  {% for child in tree.nodes if child.parentSpanId == span_id %}{{ render(child.spanId, depth + 1) }}{% endfor %}
+</div>
+{%- endif -%}
+{%- endmacro -%}
+{%- for node in tree.nodes if node.root %}{{ render(node.spanId, 0) }}{% endfor -%}
+{%- if not tree.nodes %}<span class="muted small">no spans</span>{% endif -%}
+{% endmacro %}
 {% block content %}
 <div class="toolbar">
   <a href="/">← All traces</a>
   <span class="spacer"></span>
   <span class="badge {% if trace.error_count %}err{% else %}ok{% endif %}">{{ trace.error_count }} ERROR / {{ trace.span_count }} spans</span>
+  <span class="badge">archive v{{ trace.archive_version }}</span>
 </div>
 
 <div class="grid">
@@ -15,6 +34,72 @@
   <div class="card"><div class="label">Archived</div><div class="small mono">{{ trace.archived_at_ns|utc_time }}</div>
     <div class="small muted">first span {{ trace.min_start_ns|utc_time }}</div></div>
 </div>
+
+{% if handoff_error %}
+<div class="toast error-text" role="alert">Handoff not generated: {{ handoff_error }}</div>
+{% endif %}
+{% if handoff_created %}
+<div class="toast" style="border-color:#244a32;color:var(--ok)" role="status">
+  Handoff file ready ({{ handoff_created.span_count }} spans, {{ handoff_created.service_names|join(', ') }}).
+  <a href="/handoffs/{{ handoff_created.handoff_id }}/download">Download {{ handoff_created.filename }}</a>
+</div>
+{% endif %}
+
+<h2>Outbound handoff export</h2>
+<div class="card">
+  <p class="small muted">
+    Tick the services that may leave this boundary and generate an OTLP/HTTP JSON
+    document for <code>/v1/traces</code>. The file keeps only the selected
+    services' spans, their <code>service.name</code>, legal kind and status
+    codes and original nanosecond timestamps. All other attributes, events,
+    links and status messages are omitted; operation names become the
+    placeholder <code>span</code>. A fresh trace id and fresh span ids are
+    minted per file and retained spans are reattached to their nearest retained
+    ancestor.
+  </p>
+  {% if trace.service_names %}
+  <form method="post" action="/traces/{{ trace.trace_id }}/handoffs">
+    <div class="toolbar">
+      {% for service in trace.service_names %}
+      <label class="tag" style="padding:6px 10px;cursor:pointer">
+        <input type="checkbox" name="services" value="{{ service }}" checked>
+        {{ service }}
+      </label>
+      {% endfor %}
+    </div>
+    <div class="toolbar">
+      <button class="primary" type="submit">Generate handoff file</button>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted small">No span carries a service.name, so nothing can be selected.</p>
+  {% endif %}
+</div>
+
+<h2>Generated handoff files ({{ handoffs|length }})</h2>
+{% if handoffs %}
+{% for handoff in handoffs %}
+<details class="card" style="margin-bottom:12px" {% if handoff_created and handoff.handoff_id == handoff_created.handoff_id %}open{% endif %}>
+  <summary>
+    <strong class="mono small">{{ handoff.handoff_id }}</strong>
+    <span class="muted small">· archive v{{ handoff.archive_version }} · {{ handoff.span_count }} spans / {{ handoff.root_count }} roots · {{ handoff.byte_size }} bytes</span>
+    <a class="tag" href="/handoffs/{{ handoff.handoff_id }}/download" style="margin-left:8px">↓ download</a>
+  </summary>
+  <div style="margin-top:10px">
+    <div class="small muted">Services:
+      {% for service in handoff.service_names %}<span class="tag">{{ service }}</span>{% endfor %}
+    </div>
+    <div class="small muted" style="margin:8px 0 4px">Parent / child relations (fresh span ids):</div>
+    <div>{{ handoff_tree(handoff.tree) }}</div>
+    <div class="small muted mono" style="margin-top:8px">
+      {{ handoff.filename }} · sha256 {{ handoff.content_sha256[:16] }}… · {{ handoff.created_at_ns|utc_time('%Y-%m-%d %H:%M:%S.%f') }}
+    </div>
+  </div>
+</details>
+{% endfor %}
+{% else %}
+<p class="muted small">No handoff files yet. Select services above and generate one.</p>
+{% endif %}
 
 <h2>Spans ({{ trace.spans|length }})</h2>
 {% for span in trace.spans %}

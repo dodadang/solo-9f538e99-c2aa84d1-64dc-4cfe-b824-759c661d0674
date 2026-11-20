@@ -53,6 +53,39 @@ archiving resumes — or when a failed SQLite write later succeeds — every pen
 trace is written automatically. Write failures use exponential backoff (max
 30s) and never lose the expired content.
 
+## Outbound handoff exports
+
+When a paying party has to import an archived trace into their own tracing
+backend, the archive detail page (`/traces/{traceId}`) can produce a sanitised
+OTLP/HTTP JSON document ready to `POST /v1/traces`.
+
+1. Tick the services that are allowed to leave the boundary and submit the
+   form. Only spans belonging to those services end up in the file.
+2. Each kept span retains just its resource `service.name`, a legal span
+   `kind`, a legal status `code` and its original `startTimeUnixNano` /
+   `endTimeUnixNano`. Other attributes, events, links and the status message
+   are omitted. Every operation name is replaced by the placeholder `span`.
+3. A brand new `traceId` is minted for the file and every span gets a brand new
+   unique `spanId`. Retained spans are attached to their nearest retained
+   ancestor along the original parent chain; a span whose ancestors were all
+   deselected becomes a root.
+4. A parent-chain cycle, an empty/unknown selection or a file-save failure is
+   reported on the page and no download is offered for that attempt.
+5. Generated files are listed on the detail page with their services and
+   parent/child tree and a permanent download link
+   (`GET /handoffs/{handoffId}/download`).
+
+### Archive versions and immutable downloads
+
+Every trace carries an `archive_version`. Re-archiving the same trace id
+replaces its spans and bumps the version, while previously generated handoff
+files stay byte-identical on disk: their sha256 is verified on every download,
+so replacing the trace or restarting the service never changes what an existing
+download URL returns. Files are stored inside the persisted volume next to the
+SQLite database (default `data/handoffs`, override with `HANDOFF_DIR`). An
+older SQLite volume created before this feature is migrated in place — its
+traces keep version 1 and handoffs can be generated from them immediately.
+
 ## Run with Docker Compose
 
 ```bash
@@ -70,6 +103,7 @@ set in a `.env` file next to `docker-compose.yml`:
 | `MAX_ACTIVE_TRACES` | `16` | traces occupying slots |
 | `MAX_SPANS_PER_TRACE` | `64` | distinct spans kept per trace |
 | `DB_PATH` | `/data/traces.db` | SQLite file (container) |
+| `HANDOFF_DIR` | `/data/handoffs` | generated handoff files (container) |
 | `LOG_LEVEL` | `INFO` | log level |
 
 ## Run locally
@@ -110,7 +144,9 @@ Only OTLP/HTTP JSON is decoded; protobuf exports receive HTTP 415.
 | --- | --- | --- |
 | `POST` | `/v1/traces` | OTLP/HTTP JSON export |
 | `GET` | `/` | overview: status, archived traces, pause/resume |
-| `GET` | `/traces/{traceId}` | every archived span of one trace |
+| `GET` | `/traces/{traceId}` | every archived span of one trace, handoff form and files |
+| `POST` | `/traces/{traceId}/handoffs` | generate a sanitised handoff export for selected services |
+| `GET` | `/handoffs/{handoffId}/download` | download one generated handoff file (immutable bytes) |
 | `GET` | `/api/status` | sampler state and counters |
 | `GET` | `/api/traces` | archived traces (`limit`, `offset`) |
 | `GET` | `/api/traces/{traceId}` | archived trace as JSON |
@@ -122,7 +158,8 @@ Only OTLP/HTTP JSON is decoded; protobuf exports receive HTTP 415.
 ```
 app/otlp.py      OTLP/HTTP JSON parsing and response shaping
 app/sampler.py   window/slot state machine, dedupe, cap, pause, retry
-app/storage.py   transactional SQLite archive
+app/storage.py   transactional SQLite archive, migration and handoff files
+app/handoff.py   sanitised OTLP export generation (ids, pruning, reparenting)
 app/main.py      FastAPI app factory, routes, templates
-tests/           sampler unit tests and HTTP-level tests
+tests/           sampler, handoff and HTTP-level tests
 ```

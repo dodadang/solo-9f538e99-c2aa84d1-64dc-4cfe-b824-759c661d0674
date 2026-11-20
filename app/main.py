@@ -13,9 +13,10 @@ from contextlib import asynccontextmanager
 from typing import Callable, Optional
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from .handoff import HandoffError, build_handoff
 from .otlp import OtlpParseError, export_response, parse_trace_request
 from .sampler import (
     DEFAULT_CAPACITY,
@@ -34,6 +35,7 @@ log = logging.getLogger("tailsampler")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
 DEFAULT_DB_PATH = os.path.join(BASE_DIR, "..", "data", "traces.db")
+DEFAULT_HANDOFF_DIR = os.path.join(BASE_DIR, "..", "data", "handoffs")
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", str(8 * 1024 * 1024)))
 
 # ---------------------------------------------------------------------------
@@ -99,6 +101,7 @@ def _env_int(name: str, default: int) -> int:
 def create_app(
     db_path: Optional[str] = None,
     *,
+    handoff_dir: Optional[str] = None,
     window_seconds: Optional[float] = None,
     capacity: Optional[int] = None,
     max_spans_per_trace: Optional[int] = None,
@@ -106,7 +109,8 @@ def create_app(
     clock: Optional[Callable[[], float]] = None,
 ) -> FastAPI:
     db_path = db_path or os.environ.get("DB_PATH", DEFAULT_DB_PATH)
-    store = ArchiveStore(db_path)
+    handoff_dir = handoff_dir or os.environ.get("HANDOFF_DIR", DEFAULT_HANDOFF_DIR)
+    store = ArchiveStore(db_path, handoff_dir=handoff_dir)
     sampler = TraceSampler(
         store,
         window_seconds=window_seconds
@@ -230,7 +234,11 @@ def create_app(
         )
 
     @app.get("/traces/{trace_id}", response_class=HTMLResponse)
-    async def trace_detail(request: Request, trace_id: str):
+    async def trace_detail(
+        request: Request,
+        trace_id: str,
+        handoff: Optional[str] = None,
+    ):
         trace = store.get_trace(trace_id)
         if trace is None:
             return render(
@@ -239,7 +247,77 @@ def create_app(
                 page_context(request, trace_id=trace_id),
                 status_code=404,
             )
-        return render(request, "trace.html", page_context(request, trace=trace))
+        handoffs = store.list_handoffs(trace["trace_id"])
+        created = next(
+            (item for item in handoffs if handoff and item["handoff_id"] == handoff),
+            None,
+        )
+        return render(
+            request,
+            "trace.html",
+            page_context(
+                request,
+                trace=trace,
+                handoffs=handoffs,
+                handoff_error=None,
+                handoff_created=created,
+            ),
+        )
+
+    @app.post("/traces/{trace_id}/handoffs", response_class=HTMLResponse)
+    async def create_handoff(request: Request, trace_id: str):
+        trace = store.get_trace(trace_id)
+        if trace is None:
+            return render(
+                request,
+                "missing.html",
+                page_context(request, trace_id=trace_id),
+                status_code=404,
+            )
+        form = await request.form()
+        selected = [value for value in form.getlist("services") if value]
+        try:
+            built = build_handoff(trace, selected)
+            record = store.save_handoff(
+                trace["trace_id"], int(trace.get("archive_version") or 1), built
+            )
+        except HandoffError as exc:
+            # Refused generation (cycle, empty selection, save failure): stay
+            # on the page and explain why no download is offered this time.
+            log.info("handoff refused for %s: %s", trace_id, exc)
+            return render(
+                request,
+                "trace.html",
+                page_context(
+                    request,
+                    trace=trace,
+                    handoffs=store.list_handoffs(trace["trace_id"]),
+                    handoff_error=str(exc),
+                    handoff_created=None,
+                ),
+                status_code=400,
+            )
+        return RedirectResponse(
+            url=f"/traces/{trace['trace_id']}?handoff={record['handoff_id']}",
+            status_code=303,
+        )
+
+    @app.get("/handoffs/{handoff_id}/download")
+    async def download_handoff(handoff_id: str):
+        try:
+            record, content = store.read_handoff_bytes(handoff_id)
+        except HandoffError as exc:
+            return JSONResponse(status_code=404, content={"error": str(exc)})
+        return Response(
+            content=content,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{record["filename"]}"'
+                ),
+                "Content-Length": str(len(content)),
+            },
+        )
 
     @app.post("/pause", response_class=HTMLResponse)
     async def page_pause(request: Request):

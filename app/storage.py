@@ -7,13 +7,16 @@ returns does the sampler release the trace's slot.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
 from typing import Any, Optional
 
+from .handoff import BuiltHandoff, HandoffError
 from .models import SpanRecord
 
 SCHEMA = """
@@ -33,7 +36,8 @@ CREATE TABLE IF NOT EXISTS archived_traces (
     service_names   TEXT NOT NULL DEFAULT '[]',
     min_start_ns    INTEGER,
     max_end_ns      INTEGER,
-    duration_ns     INTEGER
+    duration_ns     INTEGER,
+    archive_version INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS archived_spans (
@@ -50,7 +54,7 @@ CREATE TABLE IF NOT EXISTS archived_spans (
     end_time_ns     INTEGER,
     duration_ns     INTEGER,
     event_count     INTEGER NOT NULL DEFAULT 0,
-    link_count      INTEGER NOT NULL DEFAULT 0,
+    link_count     INTEGER NOT NULL DEFAULT 0,
     attributes_json TEXT NOT NULL DEFAULT '{}',
     resource_json   TEXT NOT NULL DEFAULT '{}',
     scope_json      TEXT NOT NULL DEFAULT '{}',
@@ -59,10 +63,26 @@ CREATE TABLE IF NOT EXISTS archived_spans (
     FOREIGN KEY (trace_id) REFERENCES archived_traces(trace_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS handoff_files (
+    handoff_id      TEXT PRIMARY KEY,
+    trace_id        TEXT NOT NULL,
+    archive_version INTEGER NOT NULL,
+    filename        TEXT NOT NULL,
+    service_names   TEXT NOT NULL DEFAULT '[]',
+    span_count      INTEGER NOT NULL,
+    root_count      INTEGER NOT NULL,
+    tree_json       TEXT NOT NULL DEFAULT '{}',
+    content_sha256  TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    created_at_ns   INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_archived_traces_archived_at
     ON archived_traces (archived_at_ns DESC);
 CREATE INDEX IF NOT EXISTS idx_archived_spans_trace
     ON archived_spans (trace_id, seq);
+CREATE INDEX IF NOT EXISTS idx_handoff_files_trace
+    ON handoff_files (trace_id, created_at_ns DESC);
 """
 
 
@@ -72,17 +92,39 @@ class ArchiveStore:
     All methods are synchronous; callers run them in a worker thread.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, handoff_dir: Optional[str] = None) -> None:
         self.path = path
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
             os.makedirs(directory, exist_ok=True)
+        # Handoff documents are kept next to the SQLite file by default, so a
+        # persisted Docker volume carries both together.
+        self.handoff_dir = handoff_dir or os.path.join(directory, "handoffs")
+        os.makedirs(self.handoff_dir, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate_legacy_volume()
             self._conn.commit()
+
+    def _migrate_legacy_volume(self) -> None:
+        """Bring an older SQLite volume up to the current schema.
+
+        Volumes written before handoffs existed lack ``archive_version``; the
+        column is added in place and every existing trace keeps version 1.
+        """
+
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(archived_traces)")
+        }
+        if "archive_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE archived_traces "
+                "ADD COLUMN archive_version INTEGER NOT NULL DEFAULT 1"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -111,12 +153,21 @@ class ArchiveStore:
             conn = self._conn
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                previous = conn.execute(
+                    "SELECT archive_version FROM archived_traces WHERE trace_id = ?",
+                    (trace_id,),
+                ).fetchone()
+                # A replaced trace keeps the same id but is a new archive
+                # version; handoffs already generated against the old version
+                # stay byte-identical on disk.
+                archive_version = (previous["archive_version"] + 1) if previous else 1
                 conn.execute(
                     "INSERT OR REPLACE INTO archived_traces ("
                     " trace_id, first_seen_ns, last_span_ns, archived_at_ns,"
                     " span_count, error_count, root_name, root_span_id,"
-                    " service_names, min_start_ns, max_end_ns, duration_ns"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " service_names, min_start_ns, max_end_ns, duration_ns,"
+                    " archive_version"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         trace_id,
                         first_seen_ns,
@@ -130,6 +181,7 @@ class ArchiveStore:
                         min_start,
                         max_end,
                         duration,
+                        archive_version,
                     ),
                 )
                 conn.execute("DELETE FROM archived_spans WHERE trace_id = ?", (trace_id,))
@@ -223,3 +275,119 @@ class ArchiveStore:
                 span[key[:-5]] = {}
         span["is_error"] = span.get("status_code") == "ERROR"
         return span
+
+    # ------------------------------------------------------------- handoffs
+    def save_handoff(
+        self, trace_id: str, archive_version: int, built: BuiltHandoff
+    ) -> dict[str, Any]:
+        """Persist a generated handoff document and its bookkeeping row.
+
+        The bytes are written first (atomic rename) and the metadata committed
+        afterwards; a failure anywhere leaves no dangling record.  Any disk
+        problem is reported as :class:`HandoffError` so the page can explain
+        that no download is available.
+        """
+
+        handoff_id = secrets.token_hex(16)
+        filename = f"handoff-{trace_id}-{handoff_id}.json"
+        target = os.path.join(self.handoff_dir, filename)
+        tmp = os.path.join(self.handoff_dir, f".{filename}.tmp-{os.getpid()}")
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(built.content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise HandoffError(f"could not save handoff file: {exc}") from exc
+
+        with self._lock:
+            conn = self._conn
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO handoff_files ("
+                    " handoff_id, trace_id, archive_version, filename,"
+                    " service_names, span_count, root_count, tree_json,"
+                    " content_sha256, byte_size, created_at_ns"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        handoff_id,
+                        trace_id,
+                        archive_version,
+                        filename,
+                        json.dumps(built.service_names, ensure_ascii=False),
+                        built.span_count,
+                        built.root_count,
+                        json.dumps(built.tree(), ensure_ascii=False, sort_keys=True),
+                        built.content_sha256,
+                        len(built.content),
+                        time.time_ns(),
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+                raise
+
+        record = self.get_handoff(handoff_id)
+        assert record is not None
+        return record
+
+    def get_handoff(self, handoff_id: str) -> Optional[dict[str, Any]]:
+        handoff_id = handoff_id.strip().lower()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM handoff_files WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return self._handoff_from_row(row)
+
+    def list_handoffs(self, trace_id: str) -> list[dict[str, Any]]:
+        trace_id = trace_id.strip().lower()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM handoff_files WHERE trace_id = ?"
+                " ORDER BY created_at_ns DESC, handoff_id",
+                (trace_id,),
+            ).fetchall()
+        return [self._handoff_from_row(row) for row in rows]
+
+    def read_handoff_bytes(self, handoff_id: str) -> tuple[dict[str, Any], bytes]:
+        """Return a handoff's metadata and exact stored bytes.
+
+        The sha256 of the on-disk content is verified before delivery so a
+        corrupted or tampered file never masquerades as the original export.
+        """
+
+        record = self.get_handoff(handoff_id)
+        if record is None:
+            raise HandoffError("handoff file does not exist")
+        path = os.path.join(self.handoff_dir, record["filename"])
+        try:
+            with open(path, "rb") as handle:
+                content = handle.read()
+        except OSError as exc:
+            raise HandoffError(
+                f"stored handoff file is unreadable: {exc}"
+            ) from exc
+        if hashlib.sha256(content).hexdigest() != record["content_sha256"]:
+            raise HandoffError("stored handoff file failed its integrity check")
+        return record, content
+
+    @staticmethod
+    def _handoff_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["service_names"] = json.loads(item.get("service_names") or "[]")
+        item["tree"] = json.loads(item.get("tree_json") or "{}")
+        item.pop("tree_json", None)
+        return item
